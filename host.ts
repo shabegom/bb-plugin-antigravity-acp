@@ -1,4 +1,4 @@
-// Host entry: wraps the shared ACP provider bridge, discovers models from the running Antigravity server, and serves the install/status host RPC.
+// Host entry: wraps the shared ACP provider bridge, serves cached model metadata, and serves the install/status host RPC.
 import fs from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
@@ -27,13 +27,12 @@ import {
   normalizeEffort,
   parseRawModels,
   resolveRawModelId,
-  rawListsEqual,
+  FALLBACK_DEFAULT_VARIANT_ID,
   type RawModel,
   type ModelCatalog,
 } from "./model-utils.js";
 
 const execFileAsync = promisify(execFile);
-
 
 const CACHE_FILE = path.join(
   os.homedir(),
@@ -43,7 +42,7 @@ const CACHE_FILE = path.join(
   "models-cache.json",
 );
 
-const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6h — picker never stale, background refresh handles rotation
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
 // Intel Macs have no official Antigravity ACP server. The `agy-acp` bridge
 // wraps the local `agy` CLI and speaks ACP, so use it when it is present.
@@ -110,25 +109,16 @@ let activeCatalog: ModelCatalog = {
   defaultFamilyId: "",
   rawModels: [],
 };
-let isInitialized = false;
-let discoveryPromise: Promise<void> | null = null;
 let cacheTimestamp = 0;
-let lastRefreshAt = 0;
-
-function isCacheStale(): boolean {
-  if (!cacheTimestamp) return true;
-  return Date.now() - cacheTimestamp > CACHE_TTL_MS;
-}
+let discoveryPromise: Promise<void> | null = null;
 
 function loadFromDiskCache(launchEnv?: Record<string, string>): boolean {
   try {
     if (fs.existsSync(CACHE_FILE)) {
       const data = JSON.parse(fs.readFileSync(CACHE_FILE, "utf8"));
       if (Array.isArray(data.rawModels) && data.rawModels.length > 0) {
-        cacheTimestamp = typeof data.timestamp === "number" ? data.timestamp : 0;
         activeCatalog = parseWithSettings(data.rawModels, launchEnv);
-        isInitialized = true;
-        lastRefreshAt = cacheTimestamp || Date.now();
+        cacheTimestamp = typeof data.timestamp === "number" ? data.timestamp : 0;
         return true;
       }
     }
@@ -141,7 +131,6 @@ function loadFromDiskCache(launchEnv?: Record<string, string>): boolean {
 function saveToDiskCache(rawModels: RawModel[]) {
   try {
     fs.mkdirSync(path.dirname(CACHE_FILE), { recursive: true });
-    cacheTimestamp = Date.now();
     fs.writeFileSync(CACHE_FILE, JSON.stringify({ rawModels, timestamp: cacheTimestamp }), "utf8");
   } catch (err) {
     if (process.env.DEBUG) console.error("[acp-antigravity] Failed saving disk cache:", err);
@@ -226,22 +215,10 @@ async function refreshModels(launchSpec?: { command: string; args: string[]; env
 
   discoveryPromise = queryAcpServer(cmd, args, env)
     .then((rawList) => {
-      if (rawList && rawList.length > 0) {
-        // Stale check: diff against current cache — handles added/deprecated models so picker never stale
-        if (!isInitialized || !rawListsEqual(rawList, activeCatalog.rawModels)) {
-          activeCatalog = parseWithSettings(rawList, env);
-          isInitialized = true;
-          saveToDiskCache(rawList);
-        } else {
-          // No change — just bump timestamp to avoid re-querying
-          cacheTimestamp = Date.now();
-          try {
-            const data = JSON.parse(fs.readFileSync(CACHE_FILE, "utf8"));
-            data.timestamp = cacheTimestamp;
-            fs.writeFileSync(CACHE_FILE, JSON.stringify(data), "utf8");
-          } catch {}
-        }
-        lastRefreshAt = Date.now();
+      if (rawList.length > 0) {
+        activeCatalog = parseWithSettings(rawList, env);
+        cacheTimestamp = Date.now();
+        saveToDiskCache(rawList);
       }
     })
     .catch((err) => {
@@ -266,6 +243,40 @@ export const experimental_providerBridge = {
         const launchSpec =
           parsed.params?.providerOptions?.acpLaunchSpec ??
           parsed.params?.options?.providerOptions?.acpLaunchSpec;
+        if (parsed.method === "provider/usage") {
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed.id,
+              result: getAntigravityProviderUsage(),
+            }) + "\n",
+          );
+          return;
+        }
+
+        if (parsed.method === "model/list") {
+          loadFromDiskCache();
+          // Discovery can authenticate. Only execution requests below may call it.
+          const catalog = parseWithSettings(
+            activeCatalog.rawModels.length > 0
+              ? activeCatalog.rawModels
+              : [{ id: FALLBACK_DEFAULT_VARIANT_ID, name: "Gemini 3.8 Flash (Medium)" }],
+            launchSpec?.env,
+          );
+
+          process.stdout.write(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: parsed.id,
+              result: {
+                models: catalog.models,
+                selectedOnlyModels: [],
+              },
+            }) + "\n",
+          );
+          return;
+        }
+
         if (launchSpec && Array.isArray(launchSpec.args)) {
           launchSpec.args = effectiveLaunchArgs(launchSpec.args);
           // Enforce auth selection at the execution-host boundary too. This
@@ -285,50 +296,13 @@ export const experimental_providerBridge = {
           line = JSON.stringify(parsed);
         }
 
-        if (parsed.method === "provider/usage") {
-          process.stdout.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: parsed.id,
-              result: await getAntigravityProviderUsage(),
-            }) + "\n",
-          );
-          return;
-        }
-
-        if (parsed.method === "model/list") {
-          if (!isInitialized || isCacheStale()) {
-            // Stale or cold — await discovery so first picker is fresh
-            await refreshModels(launchSpec);
-          } else {
-            // Re-derive from cache to honor current defaultModel setting
-            activeCatalog = parseWithSettings(activeCatalog.rawModels, launchSpec?.env);
-            if (Date.now() - lastRefreshAt > 60_000) {
-              // Background refresh (debounced 60s) to pick up added/deprecated models without blocking
-              refreshModels(launchSpec);
-            }
-          }
-
-          process.stdout.write(
-            JSON.stringify({
-              jsonrpc: "2.0",
-              id: parsed.id,
-              result: {
-                models: activeCatalog.models,
-                selectedOnlyModels: [],
-              },
-            }) + "\n",
-          );
-          return;
-        }
-
         if (
           (parsed.method === "turn/start" || parsed.method === "turn/steer") &&
           typeof parsed.params?.options?.model === "string" &&
           parsed.params.options.model.trim()
         ) {
           // A per-turn model override goes through the same Google-only resolution as thread start.
-          if (!isInitialized) loadFromDiskCache(launchSpec?.env);
+          if (activeCatalog.rawModels.length === 0) loadFromDiskCache(launchSpec?.env);
           parsed.params.options.model = resolveRawModelId(
             parsed.params.options.model,
             parsed.params.options.reasoningLevel,
@@ -345,11 +319,9 @@ export const experimental_providerBridge = {
           if (!parsed.params.options) {
             parsed.params.options = {};
           }
-          if (!isInitialized) {
-            loadFromDiskCache(launchSpec?.env);
-            if (!isInitialized && launchSpec) {
-              await refreshModels(launchSpec);
-            }
+          loadFromDiskCache(launchSpec?.env);
+          if (launchSpec && Date.now() - cacheTimestamp > CACHE_TTL_MS) {
+            await refreshModels(launchSpec);
           }
           const resolved = resolveRawModelId(
             parsed.params.options.model,

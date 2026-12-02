@@ -106,13 +106,12 @@ This enables BB's native context window tracking and context meter plugins (such
 
 ## Subscription limit reporting
 
-The provider also answers Cambium's provider-usage request on each execution
-host. It runs the host-local `agy -p /usage --output-format json` command and
-maps the Gemini and Claude/GPT five-hour and weekly quota buckets into
-Cambium's standard usage windows. That makes Antigravity appear in `cam usage
-status` and the sidebar usage panel. If `agy` is missing or its usage command
-cannot read the signed-in account, the panel reports an explicit error instead
-of showing a made-up zero.
+Cambium's background provider-usage check reports quota as unavailable. The
+Antigravity usage command can initiate sign-in and requires manual execution.
+
+Background model listings use the local model cache, or the built-in Gemini
+default when no cache is available. Starting a thread can discover models and
+populate the cache.
 
 ## Security notes
 
