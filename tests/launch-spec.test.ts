@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  agyBridgeLaunchSpec,
   effectiveLaunchArgs,
   effectiveLaunchEnv,
   withAntigravityAuth,
@@ -47,4 +48,18 @@ test("preserves configured model defaults in the launch environment", () => {
       BB_ANTIGRAVITY_DEFAULT_REASONING: "high",
     },
   );
+});
+
+test("asks the Intel agy-acp bridge for the only sign-in it offers", () => {
+  const official = {
+    command: "agy_acp_server.par",
+    args: ["--verbose"],
+    env: withAntigravityAuth({ CUSTOM: "kept" }),
+  };
+  assert.deepEqual(agyBridgeLaunchSpec(official, "agy-acp"), {
+    command: "agy-acp",
+    args: [],
+    env: { CUSTOM: "kept", BB_ACP_AUTH_METHOD_ID: "agy-login" },
+  });
+  assert.equal(official.env.BB_ACP_AUTH_METHOD_ID, "oauth-personal");
 });

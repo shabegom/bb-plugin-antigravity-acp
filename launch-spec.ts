@@ -1,5 +1,6 @@
 const UNSUPPORTED_UID_ARG = "--uid=";
 const DEFAULT_AUTH_METHOD_ID = "oauth-personal";
+const AGY_BRIDGE_AUTH_METHOD_ID = "agy-login";
 
 export function effectiveLaunchArgs(args: readonly string[]): string[] {
   return args.filter((arg) => arg !== UNSUPPORTED_UID_ARG);
@@ -11,6 +12,17 @@ export function withAntigravityAuth(
   return {
     BB_ACP_AUTH_METHOD_ID: DEFAULT_AUTH_METHOD_ID,
     ...env,
+  };
+}
+
+export function agyBridgeLaunchSpec<
+  T extends { command: string; args: string[]; env: Record<string, string> },
+>(spec: T, command: string): T {
+  return {
+    ...spec,
+    command,
+    args: [],
+    env: { ...spec.env, BB_ACP_AUTH_METHOD_ID: AGY_BRIDGE_AUTH_METHOD_ID },
   };
 }
 

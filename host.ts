@@ -19,7 +19,11 @@ import {
   probeLocal,
   runInstall,
 } from "./install.js";
-import { effectiveLaunchArgs, withAntigravityAuth } from "./launch-spec.js";
+import {
+  agyBridgeLaunchSpec,
+  effectiveLaunchArgs,
+  withAntigravityAuth,
+} from "./launch-spec.js";
 import { getAntigravityProviderUsage } from "./provider-usage.js";
 
 import {
@@ -288,8 +292,10 @@ export const experimental_providerBridge = {
           if (isDarwinIntel()) {
             const bridge = await resolveDarwinIntelBridge();
             if (bridge) {
-              launchSpec.command = DARWIN_INTEL_BRIDGE_COMMAND;
-              launchSpec.args = [];
+              Object.assign(
+                launchSpec,
+                agyBridgeLaunchSpec(launchSpec, DARWIN_INTEL_BRIDGE_COMMAND),
+              );
             }
           }
 
